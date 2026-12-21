@@ -115,6 +115,14 @@ task e2e    # end-to-end: builds the binary, runs it as a real subprocess
 
 ## Installation
 
+```sh
+semrel plugin install @semrel/updater-zig
+```
+
+This installs the binary from the registry and records its checksums in
+`.semrel.lock`. See the [plugin documentation] for configuration, prerequisites,
+and dry-run behavior.
+
 ### Binary
 
 ```bash
@@ -178,3 +186,5 @@ reports the change without writing the file.
 ## License
 
 Apache-2.0
+
+[plugin documentation]: https://www.semrel.io/plugins/updaters/updater-zig/
