@@ -10,12 +10,24 @@ Updates the package version in `build.zig.zon`, the manifest file for
 [Zig](https://ziglang.org)'s build system and package manager.
 
 This plugin is distributed as the standalone Go binary
-`semrel-plugin-updater-zig`. Semrel executes the binary as a subprocess,
-provides plugin configuration through `SEMREL_PLUGIN_*` environment variables,
-provides release context through `SEMREL_*` environment variables, reads
-standard output, and treats exit code `0` as success and any non-zero exit code
-as failure. Install the binary in `~/.semrel/plugins/` or anywhere on your
-`$PATH`.
+`semrel-plugin-updater-zig`. semrel starts the binary and talks to it over the
+semrel gRPC plugin protocol (see [Protocol](#protocol)). Install the binary in
+`~/.semrel/plugins/` or anywhere on your `$PATH`.
+
+## Protocol
+
+This plugin speaks **only** the semrel gRPC plugin protocol
+([ADR-001](https://github.com/SemRels/semrel/blob/main/docs/adr/ADR-001-grpc-plugin-transport.md),
+built on [hashicorp/go-plugin](https://github.com/hashicorp/go-plugin) with the
+[semrel-api SDK](https://github.com/SemRels/semrel-api)). It requires semrel
+0.33.0 or later. It serves the
+`FilesUpdaterPlugin` service; the release context (version, dry-run, ...)
+arrives in the `ReleaseContext` of each call, and `args` from `.semrel.yaml`
+arrive as its `config`.
+
+The legacy env/stdout/exit-code protocol is no longer supported. Running the
+binary directly prints a hint and exits with code `2`; `--version` prints the
+plugin version.
 
 ## Versioning concept
 
@@ -86,7 +98,7 @@ Given:
 }
 ```
 
-Running the plugin with `SEMREL_VERSION=v1.3.0` rewrites only the top-level
+Releasing version `v1.3.0` rewrites only the top-level
 version:
 
 ```zon
@@ -102,15 +114,15 @@ identical.
 
 ## Testing
 
-Unit tests cover `updateContent`'s brace-depth tracking directly. An additional
-end-to-end suite (build-tag `e2e`) compiles the real `semrel-plugin-updater-zig`
-binary and runs it as a subprocess against fixture `build.zig.zon` files,
-exactly the way semrel core invokes plugins — asserting the on-disk file,
-stdout, dry-run behavior, and exit codes:
+Unit tests cover `updateContent`'s brace-depth tracking directly. The gRPC
+tests and an additional end-to-end suite (build-tag `e2e`) compile the real
+`semrel-plugin-updater-zig` binary and start it over the gRPC plugin protocol,
+the way semrel core does, against fixture `build.zig.zon` files — asserting the
+on-disk file, the execution report, dry-run behavior, and error messages:
 
 ```bash
-task test   # unit tests
-task e2e    # end-to-end: builds the binary, runs it as a real subprocess
+task test   # unit and gRPC tests
+task e2e    # end-to-end: builds the binary, calls it over gRPC
 ```
 
 ## Installation
@@ -159,22 +171,38 @@ plugins:
 
 ## Options
 
-Every option can be set as an entry under `args` in `.semrel.yaml`. semrel
-passes each entry to the plugin as the environment variable shown in the table,
-so you can also set that variable directly (for example in your CI environment)
-instead of using `args`.
+Every option can be set as an entry under `args` in `.semrel.yaml`. You can
+also set the environment variable shown in the table (for example in your CI
+environment) instead of using `args`; `args` take precedence over the
+environment variable.
 
 | Argument | Environment variable | Required | Description | Default |
 | --- | --- | --- | --- | --- |
 | `file` | `SEMREL_PLUGIN_FILE` | Optional | Path to the `build.zig.zon` manifest to update. | build.zig.zon |
 
-## `SEMREL_*` release context used
+## Release context used
 
-| Variable | Description |
+The plugin reads these fields of the gRPC `ReleaseContext` (not process
+environment variables):
+
+| Field | Description |
 | --- | --- |
-| `SEMREL_VERSION` | Resolved release version for the current run. |
-| `SEMREL_NEXT_VERSION` | Next version computed by semrel for the release. |
-| `SEMREL_DRY_RUN` | Whether semrel is running in dry-run mode. |
+| `version` / `next_version` | Release version to write; a leading `v` is stripped. |
+| `dry_run` | In dry-run mode the plugin returns a unified diff in the report and does not modify the file. |
+
+## Testing locally
+
+Call the plugin through semrel instead of running the binary directly:
+
+```sh
+# dry run: prints the diff, leaves the file untouched
+semrel plugin call ./semrel-plugin-updater-zig --phase pre-tag \
+  --arg file=build.zig.zon --version 1.2.0 --dry-run
+
+# real update
+semrel plugin call ./semrel-plugin-updater-zig --phase pre-tag \
+  --arg file=build.zig.zon --version 1.2.0
+```
 
 ## Example behavior
 

@@ -5,42 +5,23 @@
 //go:build e2e
 
 // Package main_test contains an end-to-end test that builds the real
-// semrel-plugin-updater-zig binary and executes it exactly the way semrel
-// core does: as a subprocess, configured through SEMREL_* and
-// SEMREL_PLUGIN_* environment variables, reading its exit code and stdout.
+// semrel-plugin-updater-zig binary and drives it exactly the way semrel core
+// does: started with the go-plugin magic cookie and called over the semrel
+// gRPC plugin protocol (FilesUpdaterPlugin.UpdateFiles).
 //
 // Run with: go test -tags e2e ./cmd/plugin/...
 package main_test
 
 import (
+	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+
+	semrelv1 "github.com/SemRels/semrel-api/api/gen/v1"
+	"github.com/SemRels/semrel-api/sdk/sdktest"
 )
-
-// buildPluginBinary compiles the plugin exactly as the release workflow
-// does and returns the path to the resulting binary.
-func buildPluginBinary(t *testing.T) string {
-	t.Helper()
-
-	dir := t.TempDir()
-	name := "semrel-plugin-updater-zig"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	binPath := filepath.Join(dir, name)
-
-	cmd := exec.Command("go", "build", "-o", binPath, ".")
-	cmd.Dir = "."
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go build failed: %v\n%s", err, out)
-	}
-	return binPath
-}
 
 const fixtureZon = `.{
     .name = .demo,
@@ -61,30 +42,42 @@ const fixtureZon = `.{
 }
 `
 
-// TestE2E_UpdatesRealBuildZigZon runs the compiled plugin binary as an
-// actual subprocess against a realistic build.zig.zon fixture and verifies
-// the file on disk end-to-end, mirroring exactly how semrel core invokes
-// updater plugins in production.
-func TestE2E_UpdatesRealBuildZigZon(t *testing.T) {
-	binPath := buildPluginBinary(t)
-
-	dir := t.TempDir()
-	zonPath := filepath.Join(dir, "build.zig.zon")
+func writeFixture(t *testing.T) string {
+	t.Helper()
+	zonPath := filepath.Join(t.TempDir(), "build.zig.zon")
 	if err := os.WriteFile(zonPath, []byte(fixtureZon), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return zonPath
+}
 
-	cmd := exec.Command(binPath)
-	cmd.Env = append(os.Environ(),
-		"SEMREL_VERSION=v0.2.0",
-		"SEMREL_PLUGIN_FILE="+zonPath,
-	)
-	out, err := cmd.CombinedOutput()
+func updateFiles(t *testing.T, rc *semrelv1.ReleaseContext) *semrelv1.UpdateFilesResponse {
+	t.Helper()
+	p := sdktest.StartGRPC(t, sdktest.Build(t, "."), nil)
+	resp, err := p.Updater().UpdateFiles(context.Background(), &semrelv1.UpdateFilesRequest{Ctx: rc})
 	if err != nil {
-		t.Fatalf("plugin binary failed: %v\n%s", err, out)
+		t.Fatal(err)
 	}
-	if !strings.Contains(string(out), "updated "+zonPath+" to version 0.2.0") {
+	return resp
+}
+
+// TestE2E_UpdatesRealBuildZigZon calls the compiled plugin over gRPC against
+// a realistic build.zig.zon fixture and verifies the file on disk.
+func TestE2E_UpdatesRealBuildZigZon(t *testing.T) {
+	zonPath := writeFixture(t)
+
+	resp := updateFiles(t, &semrelv1.ReleaseContext{
+		Version: "v0.2.0",
+		Config:  map[string]string{"file": zonPath},
+	})
+	if resp.GetErrorMessage() != "" {
+		t.Fatalf("plugin failed: %s", resp.GetErrorMessage())
+	}
+	if out := resp.GetReport().GetOutput(); !strings.Contains(out, "updated "+zonPath+" to version 0.2.0") {
 		t.Fatalf("unexpected output: %s", out)
+	}
+	if files := resp.GetUpdatedFiles(); len(files) != 1 || files[0] != zonPath {
+		t.Fatalf("updated_files = %v", files)
 	}
 
 	got, err := os.ReadFile(zonPath)
@@ -105,31 +98,20 @@ func TestE2E_UpdatesRealBuildZigZon(t *testing.T) {
 	}
 }
 
-// TestE2E_DryRunLeavesFileUntouched exercises SEMREL_DRY_RUN end-to-end:
-// the binary must report the change without ever writing to disk.
+// TestE2E_DryRunLeavesFileUntouched exercises dry-run end-to-end: the plugin
+// must report the change without ever writing to disk.
 func TestE2E_DryRunLeavesFileUntouched(t *testing.T) {
-	binPath := buildPluginBinary(t)
+	zonPath := writeFixture(t)
 
-	dir := t.TempDir()
-	zonPath := filepath.Join(dir, "build.zig.zon")
-	if err := os.WriteFile(zonPath, []byte(fixtureZon), 0o644); err != nil {
-		t.Fatal(err)
+	resp := updateFiles(t, &semrelv1.ReleaseContext{
+		Version: "v0.2.0",
+		DryRun:  true,
+		Config:  map[string]string{"file": zonPath},
+	})
+	if resp.GetErrorMessage() != "" || len(resp.GetUpdatedFiles()) != 0 {
+		t.Fatalf("dry-run response = %v", resp)
 	}
-
-	cmd := exec.Command(binPath)
-	cmd.Env = append(os.Environ(),
-		"SEMREL_VERSION=v0.2.0",
-		"SEMREL_PLUGIN_FILE="+zonPath,
-		"SEMREL_DRY_RUN=true",
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("plugin binary failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "[dry-run]") {
-		t.Fatalf("unexpected output: %s", out)
-	}
-	if !strings.Contains(string(out), "--- a/"+zonPath+"\n+++ b/"+zonPath+"\n") {
+	if out := resp.GetReport().GetOutput(); !strings.Contains(out, "--- a/"+zonPath+"\n+++ b/"+zonPath+"\n") {
 		t.Fatalf("expected unified diff in output: %s", out)
 	}
 
@@ -142,18 +124,11 @@ func TestE2E_DryRunLeavesFileUntouched(t *testing.T) {
 	}
 }
 
-// TestE2E_MissingVersionFails verifies the subprocess exit code contract:
-// semrel core treats any non-zero exit code as plugin failure.
+// TestE2E_MissingVersionFails verifies that a missing version is reported as
+// a plugin failure through the response error_message.
 func TestE2E_MissingVersionFails(t *testing.T) {
-	binPath := buildPluginBinary(t)
-
-	cmd := exec.Command(binPath)
-	cmd.Env = os.Environ()
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected non-zero exit code, got success; output:\n%s", out)
-	}
-	if !strings.Contains(string(out), "SEMREL_VERSION is required") {
-		t.Fatalf("unexpected output: %s", out)
+	resp := updateFiles(t, &semrelv1.ReleaseContext{})
+	if !strings.Contains(resp.GetErrorMessage(), "SEMREL_VERSION is required") {
+		t.Fatalf("error_message = %q", resp.GetErrorMessage())
 	}
 }
